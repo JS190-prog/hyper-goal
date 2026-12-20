@@ -178,8 +178,9 @@ class Crew:
         cmd = self.last_cmd = build_spawn_command(self.cfg, out / "prompt.md", out / "out", self.assemble, mode=mode, workspace=workspace, other_family=other_family, budget=budget)
         self.log("worker_start", step=self.steps, role=role)
         stdin = prompt if cmd[1] == "-p" else None
-        proc = subprocess.Popen(cmd, cwd=str(workspace or self.cfg.workspace), stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+        proc = goal.spawn(cmd, cwd=str(workspace or self.cfg.workspace), stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                          env={**os.environ, "PYTHONUTF8": "1"})        # Python 워커(llm-assemble)도 UTF-8 로 쓰게 한다
         pid = self.cfg.workspace / ".hyper-goal" / "worker.pid"
         pid.write_text(json.dumps({"pid": proc.pid, "born": born(proc.pid)}), encoding="utf-8")
         late = False
@@ -212,6 +213,9 @@ class Crew:
 
     @staticmethod
     def stop(proc: subprocess.Popen) -> tuple[str, str]:
+        if goal.WINDOWS:                                 # SIGTERM 을 먼저 보낼 방법이 없다. Job 째 끈다
+            goal.kill_tree(proc)
+            return proc.communicate()
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
                 os.killpg(proc.pid, sig)
@@ -530,12 +534,7 @@ class Driver:
                     self.ask("fill", ask_fill(self.g(), text), lambda r: self.edit(goal.extend, r if isinstance(r, dict) else {"pieces": r}))
 
 
-def born(pid: int) -> str:
-    """프로세스가 태어난 때. 같은 번호의 다른 프로세스와 가린다."""
-    try:
-        return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
-    except OSError:
-        return ""
+born = goal.born
 
 
 def reap(keep: Path) -> bool:
@@ -545,11 +544,7 @@ def reap(keep: Path) -> bool:
         old = json.loads(pid.read_text(encoding="utf-8"))
         if not old["born"] or born(old["pid"]) != old["born"]:     # 번호가 다른 프로세스에 다시 쓰였으면 건드리지 않는다
             return False
-        os.killpg(old["pid"], signal.SIGTERM)
-        for _ in range(50):
-            time.sleep(0.1)
-            os.killpg(old["pid"], 0)
-        os.killpg(old["pid"], signal.SIGKILL)
+        goal.end_pid(old["pid"])
         return True
     except (OSError, ValueError, KeyError, TypeError) as e:
         return isinstance(e, ProcessLookupError)
@@ -611,12 +606,9 @@ def run_hyper_goal_loop(cfg: HyperGoalConfig, *, assemble_script: Path | None = 
         (keep / ".gitignore").write_text("*\n", encoding="utf-8")
     crew = Crew(cfg, trace, root, assemble_script)
     path, status, error, text = None, "failed", None, ""
-    with open(keep / "runner.lock", "a", encoding="utf-8") as lk:
-        if goal.fcntl:
-            try:
-                goal.fcntl.flock(lk, goal.fcntl.LOCK_EX | goal.fcntl.LOCK_NB)
-            except OSError:
-                return result("failed", "이 폴더에서 다른 실행기가 돌고 있다", compiled_prompt=compiled, validation=val)
+    with goal.hold(keep / "runner.lock", wait=False) as got:
+        if not got:
+            return result("failed", "이 폴더에서 다른 실행기가 돌고 있다", compiled_prompt=compiled, validation=val)
         if reap(keep):
             crew.log("orphan_worker_stopped")
         try:
@@ -673,4 +665,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):                  # Windows 는 파이프로 나갈 때 cp949 로 쓴다
+        if _s:
+            _s.reconfigure(encoding="utf-8", errors="replace")
     raise SystemExit(main())

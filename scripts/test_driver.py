@@ -221,7 +221,10 @@ elif "결과물을 처음 보는 사람" in prompt: say = json.dumps({{**{PASS!r
 print(json.dumps({{"type": "result", "result": say, "total_cost_usd": 0.4}}))
 """)
         claude.chmod(0o755)
-        os.environ["PATH"] = f"{top / 'bin'}:{os.environ['PATH']}"
+        if agent.goal.WINDOWS:                           # shebang 으로는 돌지 않는다. PATHEXT 가 찾는 .cmd 로 감싼다
+            claude.rename(claude.with_suffix(".py"))
+            claude.with_suffix(".cmd").write_text(f'@"{sys.executable}" "%~dp0claude.py" %*\n', encoding="utf-8")
+        os.environ["PATH"] = f"{top / 'bin'}{os.pathsep}{os.environ['PATH']}"
         cfg = agent.HyperGoalConfig(goal=RAW, workspace=self.ws, max_budget_usd=9)
         r = agent.run_hyper_goal_loop(cfg, assemble_script=top / "없음")
         self.assertEqual((r.status, round(r.cost_usd, 2)), ("completed", 1.6), r.error)
@@ -254,22 +257,32 @@ class Killed(Base):
             if alive.is_file() and alive.read_text():
                 break
             time.sleep(0.1)
-        os.kill(p.pid, signal.SIGKILL)
+        p.kill()                                         # POSIX 는 SIGKILL
         p.wait()
         worker = int(alive.read_text())
-        os.kill(worker, 0)                               # 실행기가 죽어도 워커는 홀로 살아 있다
+        if agent.goal.WINDOWS:                           # kill-on-close Job 이라 실행기와 함께 워커도 끝난다
+            for _ in range(50):
+                if not agent.born(worker):
+                    break
+                time.sleep(0.1)
+            self.assertEqual(agent.born(worker), "", "실행기가 죽으면 워커도 끝나야 한다")
+        else:
+            os.kill(worker, 0)                           # 실행기가 죽어도 워커는 홀로 살아 있다
         done = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         r = json.loads(done.stdout)
         self.assertEqual((r["status"], r["pieces_done"]), ("completed", 2))
         self.assertEqual(len(self.prompts("[이 조각] P1 ")), 1, "통과한 조각은 다시 만들지 않는다")
-        with self.assertRaises(ProcessLookupError):
-            os.kill(worker, 0)
+        if agent.goal.WINDOWS:                           # os.kill(pid, 0) 은 Windows 에서 그 프로세스를 끝낸다
+            self.assertEqual(agent.born(worker), "")
+        else:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(worker, 0)
 
     def test_reap_spares_a_stranger_with_the_same_number(self):
         keep = self.ws / ".hyper-goal"
         keep.mkdir()
-        p = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=not agent.goal.WINDOWS)
         try:
             (keep / "worker.pid").write_text(json.dumps({"pid": p.pid, "born": "Thu Jan  1 00:00:00 1970"}))
             self.assertFalse(agent.reap(keep))

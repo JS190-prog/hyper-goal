@@ -5,7 +5,7 @@ hooks:
   Stop:
     - hooks:
         - type: command
-          command: 'python3 "$HOME/.claude/skills/hyper-goal/scripts/goal.py" hook'
+          command: '"C:/Users/USER/AppData/Local/Microsoft/WindowsApps/PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0/pythonw.exe" "C:/Users/USER/.agents/skills/hyper-goal/scripts/goal.py" hook'
           timeout: 20
 ---
 
@@ -14,7 +14,7 @@ hooks:
 큰 목표를 끝까지 해내는 스킬이다. 기준은 높게 잡되 힘은 **나누고, 확인하고, 끝내는 데** 쓴다. 진행은 네 말이 아니라 장부가 정한다. 장부가 통과로 적은 것만 끝난 것이다.
 
 ```bash
-HG=~/.claude/skills/hyper-goal/scripts/goal.py     # Claude Code 밖에서는 ~/.agents/skills/hyper-goal/scripts/goal.py
+HG=~/.agents/skills/hyper-goal/scripts/goal.py     # 두 Claude 계정과 Codex 가 같이 쓰는 경로. Windows 는 Git Bash 가 필요하다
 $HG next      # 어디까지 했고 지금 무엇을 할지. 세션을 새로 열었을 때도 이것부터
 ```
 
@@ -90,7 +90,7 @@ JSON
 1. `$HG review --how "여는 법"` 이 결과물의 사본을 뜨고 리뷰어에게 줄 글을 낸다. 리뷰어마다 한 번씩 받아 **그대로** 준다. 만든 이유, 계획, "테스트 통과"를 덧붙이지 않는다.
 2. 첫 바퀴는 둘에게 동시에 준다. 하나만 부를 수 있으면 앞의 것이다.
    - `hyper-goal-critic` 서브에이전트(없으면 새 서브에이전트)
-   - 다른 회사 모델: `python3 ~/.agents/skills/llm-assemble/scripts/assemble.py call --backend auto --different-from host --effort high --mode write --workspace <글에 적힌 사본> --prompt-file <글>`
+   - 다른 회사 모델: T3 Code 에서는 `delegate_task` 로 만든 쪽과 다른 제공자(Claude 가 만들었으면 Codex)에게 맡긴다. 계정·모델은 `~/.codex/rules/t3-model-routing.md` 의 검토 규칙대로 고르고 effort 는 high 다. `task` 에는 받은 글을 그대로 넣고 글에 적힌 사본 경로를 함께 준다. T3 밖이고 `llm-assemble` 이 설치돼 있으면 `python3 ~/.agents/skills/llm-assemble/scripts/assemble.py call --backend auto --different-from host --effort high --mode write --workspace <글에 적힌 사본> --prompt-file <글>`
 3. 받은 JSON 은 **고치기 전에, 고쳐 쓰지 않고 그대로** `$HG review --by "누구" -` 에 넣는다. 지적의 무게를 네가 바꾸지 않는다. 고치기 전 결과물을 본 리뷰와 직접 해 본 것(`tried`)이 셋보다 적은 리뷰는 장부가 받지 않는다.
 4. must 지적은 조각이 된다. 먼저 지적대로 해 보고, 사실이면 그것을 재는 확인을 붙여 고치고, 아니면 `drop --why`. 고친 뒤에는 한 명에게 다시 준다(세 바퀴까지).
 5. `look` 판정은 마지막으로 고친 뒤에 열어서 본다.

@@ -39,8 +39,11 @@ from typing import Any
 
 try:
     import fcntl
-except ImportError:                                      # Windows: 잠금 없이 돈다
+except ImportError:                                      # Windows: msvcrt 로 잠그고 Job 으로 끈다
     fcntl = None
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
 
 FAILS_MAX = 3                                            # 같은 방법으로 떨어질 수 있는 횟수
 REVIEWS_MAX = 3
@@ -55,6 +58,156 @@ COPY_LIMIT = 500_000_000                                 # 리뷰어에게 줄 �
 CHECK_TIMEOUT = 900
 PROBE_TIMEOUT = 120
 CLOSED = {"done", "dropped"}
+
+# ---------- 프로세스와 잠금 ----------
+# POSIX 는 프로세스 그룹(start_new_session · killpg)과 flock 을 쓴다. Windows 에는 둘 다 없다.
+# 그래서 확인 명령과 워커를 일시정지 상태로 띄워 kill-on-close Job 에 넣은 뒤 재개하고(부모가 먼저
+# 끝나도 자손이 Job 에 남는다), 끌 때는 Job 을 통째로 끝낸다. 잠금은 msvcrt 로 한다.
+
+WINDOWS = os.name == "nt"
+
+if WINDOWS:
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _ntdll = ctypes.WinDLL("ntdll")
+    _H, _P = wintypes.HANDLE, ctypes.c_void_p
+    for _f, _args, _res in (("CreateJobObjectW", (_P, wintypes.LPCWSTR), _H),
+                            ("SetInformationJobObject", (_H, ctypes.c_int, _P, wintypes.DWORD), wintypes.BOOL),
+                            ("AssignProcessToJobObject", (_H, _H), wintypes.BOOL),
+                            ("TerminateJobObject", (_H, wintypes.UINT), wintypes.BOOL),
+                            ("CloseHandle", (_H,), wintypes.BOOL),
+                            ("OpenProcess", (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD), _H),
+                            ("GetExitCodeProcess", (_H, ctypes.POINTER(wintypes.DWORD)), wintypes.BOOL),
+                            ("GetProcessTimes", (_H, *[ctypes.POINTER(wintypes.FILETIME)] * 4), wintypes.BOOL)):
+        getattr(_k32, _f).argtypes, getattr(_k32, _f).restype = _args, _res
+    _ntdll.NtResumeProcess.argtypes, _ntdll.NtResumeProcess.restype = (_H,), ctypes.c_long
+
+    class _JobLimits(ctypes.Structure):                  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [("user_time", ctypes.c_int64), ("job_time", ctypes.c_int64), ("flags", wintypes.DWORD),
+                    ("min_ws", ctypes.c_size_t), ("max_ws", ctypes.c_size_t), ("active", wintypes.DWORD),
+                    ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD), ("scheduling", wintypes.DWORD),
+                    ("io", ctypes.c_uint64 * 6), ("proc_mem", ctypes.c_size_t), ("job_mem", ctypes.c_size_t),
+                    ("peak_proc_mem", ctypes.c_size_t), ("peak_job_mem", ctypes.c_size_t)]
+
+
+def bash() -> str:
+    """확인 명령을 돌릴 bash. Windows 에서 이름만 주면 PATH 보다 먼저 System32 의 WSL bash 가 잡힌다."""
+    if not WINDOWS:
+        return "bash"
+    if os.environ.get("HYPER_GOAL_BASH"):
+        return os.environ["HYPER_GOAL_BASH"]
+    git = shutil.which("git")
+    roots = list(Path(git).resolve().parents)[:3] if git else []
+    roots += [Path(os.environ[v]) / sub for v, sub in (("ProgramFiles", "Git"), ("ProgramW6432", "Git"), ("LOCALAPPDATA", "Programs/Git")) if os.environ.get(v)]
+    for r in roots:
+        for c in (r / "bin" / "bash.exe", r / "usr" / "bin" / "bash.exe"):
+            if c.is_file():
+                return str(c)
+    raise Refuse("Git Bash(bash.exe)를 찾지 못했다. HYPER_GOAL_BASH 에 경로를 적는다(System32 의 WSL bash 는 쓰지 않는다)")
+
+
+def spawn(cmd: list[str], **kw: Any) -> subprocess.Popen:
+    """자손까지 한 번에 끌 수 있게 띄운다."""
+    if not WINDOWS:
+        return subprocess.Popen(cmd, start_new_session=True, **kw)
+    p = subprocess.Popen(cmd, creationflags=0x4 | 0x08000000, **kw)    # CREATE_SUSPENDED | CREATE_NO_WINDOW
+    handle = wintypes.HANDLE(int(p._handle))
+    try:
+        job = _k32.CreateJobObjectW(None, None)
+        limits = _JobLimits(flags=0x2000)                # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if job and not (_k32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+                        and _k32.AssignProcessToJobObject(job, handle)):
+            _k32.CloseHandle(job)
+            job = None
+        p.job = job                                      # 없으면 끌 때 taskkill 로 나무를 끈다
+    finally:
+        if _ntdll.NtResumeProcess(handle) != 0:
+            p.kill()
+            raise OSError(f"띄운 프로세스를 재개하지 못했다: {cmd[0]}")
+    return p
+
+
+def kill_tree(p: subprocess.Popen) -> None:
+    """프로세스와 그 자손을 모두 끈다."""
+    if not WINDOWS:
+        with contextlib.suppress(OSError):
+            os.killpg(p.pid, signal.SIGKILL)
+        return
+    job, p.job = getattr(p, "job", None), None
+    if job:
+        _k32.TerminateJobObject(job, 1)
+        _k32.CloseHandle(job)
+    elif p.poll() is None:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+
+
+def end_pid(pid: int) -> None:
+    """번호로만 아는 프로세스 무리를 끈다. 없으면 ProcessLookupError."""
+    if WINDOWS:
+        if not born(pid):
+            raise ProcessLookupError(pid)
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+        return
+    os.killpg(pid, signal.SIGTERM)
+    for _ in range(50):
+        time.sleep(0.1)
+        os.killpg(pid, 0)
+    os.killpg(pid, signal.SIGKILL)
+
+
+def born(pid: int) -> str:
+    """프로세스가 태어난 때. 살아 있지 않으면 빈 글. 같은 번호를 다시 쓴 다른 프로세스와 가린다."""
+    if not WINDOWS:
+        try:
+            return subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        except OSError:
+            return ""
+    h = _k32.OpenProcess(0x1000, False, pid)             # PROCESS_QUERY_LIMITED_INFORMATION. os.kill 은 Windows 에서 프로세스를 죽인다
+    if not h:
+        return ""
+    try:
+        code, times = wintypes.DWORD(), [wintypes.FILETIME() for _ in range(4)]
+        if not _k32.GetExitCodeProcess(h, ctypes.byref(code)) or code.value != 259:     # STILL_ACTIVE
+            return ""
+        if not _k32.GetProcessTimes(h, *(ctypes.byref(t) for t in times)):
+            return ""
+        return str(times[0].dwHighDateTime << 32 | times[0].dwLowDateTime)
+    finally:
+        _k32.CloseHandle(h)
+
+
+def _lock(lk: Any, wait: bool) -> bool:
+    if fcntl:
+        if wait:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            return True
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+    lk.seek(0)
+    while True:
+        try:
+            msvcrt.locking(lk.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            if not wait:
+                return False
+            time.sleep(0.05)
+
+
+@contextlib.contextmanager
+def hold(path: Path, wait: bool = True):
+    """파일을 잠근다. wait=False 이면 다른 쪽이 쥐고 있을 때 False 를 낸다."""
+    with open(path, "a", encoding="utf-8") as lk:
+        got = _lock(lk, wait)
+        try:
+            yield got
+        finally:
+            if got and not fcntl:
+                lk.seek(0)
+                with contextlib.suppress(OSError):
+                    msvcrt.locking(lk.fileno(), msvcrt.LK_UNLCK, 1)
 
 EXAMPLE = {
     "aim": "한두 문장. 이 결과물이 어느 수준이어야 하는지",
@@ -190,9 +343,7 @@ def load(path: Path) -> dict[str, Any]:
 @contextlib.contextmanager
 def opened(path: Path):
     """잠그고 읽고, 블록이 예외 없이 끝나면 저장한다."""
-    with open(path.with_name("lock"), "a", encoding="utf-8") as lk:
-        if fcntl:
-            fcntl.flock(lk, fcntl.LOCK_EX)
+    with hold(path.with_name("lock")):
         g = load(path)
         yield g
         if g["status"] == "done" and left(g):            # 끝난 목표에 새 일이 생기면 다시 연다
@@ -252,17 +403,17 @@ def hollow(cmd: str, about: str = "") -> str | None:
 
 def run(cmd: str, cwd: str | Path, timeout: float = CHECK_TIMEOUT) -> dict[str, Any]:
     t0 = now()
+    sh = bash()
     with tempfile.TemporaryFile() as log:                # 파이프로 받으면 뒤에 남은 프로세스가 닫을 때까지 기다리게 된다
         try:
-            p = subprocess.Popen(["bash", "-eo", "pipefail", "-c", cmd], cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            p = spawn([sh, "-eo", "pipefail", "-c", cmd], cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         except OSError as e:
             return {"ok": False, "code": None, "secs": 0, "tail": str(e), "at": t0}
         try:
             code = p.wait(timeout)
         except subprocess.TimeoutExpired:
             code = None
-        with contextlib.suppress(OSError):               # 통과해도 끈다. 남은 서버에 다음 확인이 붙으면 죽은 결과물도 통과한다
-            os.killpg(p.pid, signal.SIGKILL)
+        kill_tree(p)                                     # 통과해도 끈다. 남은 서버에 다음 확인이 붙으면 죽은 결과물도 통과한다
         p.wait()
         log.seek(0)
         out = log.read().decode("utf-8", "replace")
@@ -902,7 +1053,7 @@ def hook(d: dict[str, Any]) -> dict[str, Any] | None:
         h["blocks"] = h.get("blocks", 0) + 1
         return {"decision": "block", "reason": f"[hyper-goal] 목표가 아직 끝나지 않았다. 이어서 한다.\n{board(g)}\n"
                 "사용자만 정할 수 있는 일이면 그 조각만 block 으로 세우고 다른 조각을 한다. 사용자가 멈추라고 했으면 pause 로 멈춘다. "
-                f"명령: python3 {Path(__file__).resolve()} next"}
+                f"명령: python3 {Path(__file__).resolve().as_posix()} next"}
 
 
 # ---------- 명령 ----------
@@ -1049,4 +1200,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):                  # Windows 는 파이프로 나갈 때 cp949 로 써서 훅·로그의 한글이 깨진다
+        if _s:                                           # pythonw 는 핸들이 없으면 None
+            _s.reconfigure(encoding="utf-8", errors="replace")
     raise SystemExit(main())

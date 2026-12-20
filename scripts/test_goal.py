@@ -279,14 +279,14 @@ class Finish(Base):
         self.assertIn(RAW, text)
         self.assertNotIn("골격", text)
         self.assertNotIn("P1", text)
-        copy = Path(re.search(r"^/.*hyper-goal-review-.*$", text, re.M).group(0))
+        copy = Path(re.search(r"^(?:/|[A-Za-z]:[\\/]).*hyper-goal-review-.*$", text, re.M).group(0))
         self.assertEqual([p.name for p in copy.iterdir()], ["app.txt"], "장부는 사본에 없다")
         (copy / "app.txt").write_text("리뷰어가 망가뜨림")
         self.assertEqual(self.app.read_text(), "내용")
 
     def test_copies_last_one_round(self):
         def copy():
-            return Path(re.search(r"^/.*hyper-goal-review-.*$", self.go("review")[1], re.M).group(0))
+            return Path(re.search(r"^(?:/|[A-Za-z]:[\\/]).*hyper-goal-review-.*$", self.go("review")[1], re.M).group(0))
 
         self.begin()
         self.all_pieces()
@@ -476,14 +476,19 @@ class Outsider(Base):
         self.assertEqual(self.go("finish")[0], 0, "새로 생긴 파일만으로는 되돌리지 않는다")
 
     def test_a_server_left_by_a_check_dies(self):
-        mark = self.ws / "pid"
-        for cmd in (f"sleep 300 >/dev/null 2>&1 & echo $! > {mark}; true && cat {mark}", f"sleep 300 & echo $! > {mark}; cat {mark}"):
+        mark = self.ws.as_posix() + "/pid"
+        pid = "$(cat /proc/$!/winpid)" if goal.WINDOWS else "$!"   # Git Bash 의 $! 는 Windows 프로세스 번호가 아니다
+        for cmd in (f"sleep 300 >/dev/null 2>&1 & echo {pid} > {mark}; true && cat {mark}", f"sleep 300 & echo {pid} > {mark}; cat {mark}"):
             t = time.time()
             self.assertTrue(goal.run(cmd, self.ws, 20)["ok"])
             self.assertLess(time.time() - t, 5, "뒤에 남은 프로세스를 기다리지 않는다")
             time.sleep(0.1)
-            with self.assertRaises(ProcessLookupError):
-                os.kill(int(mark.read_text()), 0)
+            left = int(Path(mark).read_text())
+            if goal.WINDOWS:                             # os.kill(pid, 0) 은 Windows 에서 그 프로세스를 끝내 버린다
+                self.assertEqual(goal.born(left), "", "확인이 띄운 프로세스가 남았다")
+            else:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(left, 0)
 
     def test_build_or_grep_on_source_is_no_check(self):
         for cmd in ("npm run build", "python3 -m py_compile c.py", "grep -q sub c.py", 'test -s "$(pwd)/app.py"', "cd x && npm ci && npm run lint", "npx tsc --noEmit", "cargo build", 'test "$(ls src | wc -l)" -ge 3'):
@@ -565,7 +570,7 @@ class Hook(Base):
     def test_hook_never_breaks_the_session(self):
         self.begin()
         goal.attached("s-1").write_text("{깨짐")
-        p = subprocess.run([sys.executable, str(HERE / "goal.py"), "hook"], input='{"session_id":"s-1"}', capture_output=True, text=True, env=os.environ)
+        p = subprocess.run([sys.executable, str(HERE / "goal.py"), "hook"], input='{"session_id":"s-1"}', capture_output=True, text=True, encoding="utf-8", env=os.environ)
         self.assertEqual(p.returncode, 0)
         self.assertNotIn("block", p.stdout)
 
